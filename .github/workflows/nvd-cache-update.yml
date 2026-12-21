@@ -13,9 +13,10 @@ env:
   # builds consume. Must stay in sync with the :check goal version in
   # sonar-scan.yml, since the H2 schema must match between writer and reader.
   DC_VERSION: '12.1.8'
-  # vulnz (open-vulnerability-cli) release used to mirror the NVD data feed.
-  VULNZ_VERSION: '9.0.4'
-  # Local directory holding the vulnz-generated NVD data feed (nvdcve-*.json.gz).
+  # NVD's official static yearly feeds (same data as the NVD API, refreshed
+  # daily; "modified" every ~2h). Plain file downloads, no API key needed.
+  NVD_FEED_BASE: 'https://nvd.nist.gov/feeds/json/cve/2.0'
+  # Local directory the feeds are downloaded into (nvdcve-*.json.gz).
   DATAFEED_DIR: nvd-datafeed
 
 jobs:
@@ -33,25 +34,6 @@ jobs:
             [
             {"id": "nexus", "name":"nexus", "mirrorOf":"*", "url":"${{ vars.MAVEN_REPO_URL }}"}
             ]
-
-      # vulnz keeps its own incremental mirror between runs (its watermark lives
-      # in cache.properties). Restoring the prior feed means a normal night only
-      # pulls NVD's small daily delta instead of the full ~341k-record dataset.
-      - name: Restore NVD data feed mirror
-        uses: krystof-io/cache@v5.0.5-1.0.0
-        with:
-          path: ~/${{ env.DATAFEED_DIR }}
-          key: nvd-datafeed-cache-${{ steps.cache-keys.outputs.date }}
-          restore-keys: |
-            nvd-datafeed-cache-
-        env:
-          RUNS_ON_S3_BUCKET_CACHE: 'runner-caches'
-          AWS_ACCESS_KEY_ID: ${{ secrets.S3_CACHE_ACCESS_KEY }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_CACHE_SECRET_KEY }}
-          RUNS_ON_S3_BUCKET_ENDPOINT: ${{ vars.S3_CACHE_ENDPOINT }}
-          RUNS_ON_AWS_REGION: ${{ vars.S3_CACHE_REGION }}
-          RUNS_ON_S3_FORCE_PATH_STYLE: 'true'
-          RUNS_ON_GLOBAL_CACHE_PREFIX: 'cache-global'
 
       # The H2 database built below is what builds consume (restored in
       # sonar-scan.yml as owasp-nvd-data-*). This action saves it at post-job.
@@ -71,43 +53,56 @@ jobs:
           RUNS_ON_S3_FORCE_PATH_STYLE: 'true'
           RUNS_ON_GLOBAL_CACHE_PREFIX: 'cache-global'
 
-      - name: Download vulnz CLI
+      # We deliberately do NOT use the NVD REST API here: a cold-start pull of the
+      # full dataset takes hours and dies on NVD's Cloudflare 524s. The static
+      # feeds take under a minute, so nothing needs to be cached between runs.
+      # cache.properties tells dependency-check which feeds exist; without it,
+      # it fails outright if the current year's feed isn't published yet.
+      - name: Download NVD data feeds
+        timeout-minutes: 60
         run: |
-          curl -fsSL -o /tmp/vulnz.jar \
-            "https://github.com/jeremylong/open-vulnerability-cli/releases/download/v${VULNZ_VERSION}/vulnz-${VULNZ_VERSION}.jar"
-          # Confirm the jar is present and runnable (top-level help exits 0).
-          java -jar /tmp/vulnz.jar -h
-
-      # This is the ONLY step that talks to the live NVD API. It is isolated to
-      # this single nightly job (builds never call NVD), can be given a long
-      # window, and resumes from the restored mirror — so the cost of NVD's
-      # periodic full-dataset re-stamp is paid once here, centrally, not per build.
-      - name: Refresh NVD data feed mirror (vulnz)
-        # Single long-running attempt. While NVD is degraded (HTTP/2 stream resets)
-        # during its SSVC/Affected reprocessing window, the full ~341k-record pull is
-        # slow but progresses. vulnz retries the resets internally and only advances
-        # its watermark on a COMPLETE pull, so short capped retries just cold-restart
-        # and waste time. Give it one uninterrupted window (under GitHub's 6h job cap)
-        # to finish the single full pull that seeds the mirror; later nights then pull
-        # only small daily deltas and finish quickly.
-        timeout-minutes: 330
-        run: |
+          set -euo pipefail
           dir="$HOME/${DATAFEED_DIR}"
-          mkdir -p "$dir"
-          echo "::group::vulnz NVD mirror refresh (single long attempt)"
-          # --maxRetry: ride through NVD's sustained 503/429 bursts. The default
-          #   (~10) makes vulnz abort within minutes during the reprocessing window;
-          #   a high budget lets it wait the bursts out across the long window below.
-          # --delay: pace requests (ms) to reduce the load that triggers the 503s.
-          #   (Note: vulnz only honors --delay as a flag, NOT a DELAY env var.)
-          timeout 320m java -jar /tmp/vulnz.jar cve --cache --directory "$dir" \
-            --maxRetry 50 \
-            --delay 4000
-          echo "::endgroup::"
-          echo "NVD data feed refreshed."
-          ls -lh "$dir"
-        env:
-          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+          rm -rf "$dir"; mkdir -p "$dir"
+          props="$dir/cache.properties"
+          echo "prefix=nvdcve-" > "$props"
+
+          fetch() { curl -fsSL --retry 8 --retry-all-errors --retry-max-time 900 --connect-timeout 30 --max-time 600 -o "$2" "$1"; }
+
+          # Download one feed and verify it against the SHA-256 (of the uncompressed
+          # JSON) in its .meta file. The meta is re-fetched on each attempt because NVD
+          # may republish a feed between the two downloads.
+          get_feed() {
+            local name=$1 attempt meta="$dir/nvdcve-$1.meta" gz="$dir/nvdcve-$1.json.gz" want got modified
+            for attempt in 1 2 3; do
+              if fetch "$NVD_FEED_BASE/nvdcve-2.0-$name.meta" "$meta" && fetch "$NVD_FEED_BASE/nvdcve-2.0-$name.json.gz" "$gz"; then
+                want=$(tr -d '\r' < "$meta" | sed -n 's/^sha256://p' | tr 'A-F' 'a-f')
+                got=$(gzip -dc "$gz" | sha256sum | cut -d' ' -f1) || got=corrupt
+                if [ -n "$want" ] && [ "$want" = "$got" ]; then
+                  modified=$(tr -d '\r' < "$meta" | sed -n 's/^lastModifiedDate://p')
+                  echo "lastModifiedDate.$name=$(date -u -d "$modified" +%Y-%m-%dT%H:%M:%SZ)" >> "$props"
+                  echo "  $name ok ($modified)"
+                  return 0
+                fi
+              fi
+              echo "::warning::NVD feed '$name' failed download/checksum (attempt $attempt)"
+              sleep $((attempt * 20))
+            done
+            return 1
+          }
+
+          year=$(date -u +%Y)
+          for y in $(seq 2002 $((year - 1))); do get_feed "$y"; done
+          # In early January NVD may not have published the new year's feed yet, so
+          # a 404 is tolerated then. Any other failure still fails the job.
+          status=$(curl -sSIL -o /dev/null -w '%{http_code}' --connect-timeout 30 --max-time 60 "$NVD_FEED_BASE/nvdcve-2.0-$year.meta") || true
+          if [ "$(date -u +%m)" = "01" ] && [ "$status" = "404" ]; then
+            echo "::warning::NVD has not published the $year feed yet; continuing without it"
+          else
+            get_feed "$year"
+          fi
+          get_feed modified
+          echo "lastModifiedDate=$(sed -n 's/^lastModifiedDate.modified=//p' "$props")" >> "$props"
 
       - name: Create minimal Maven project
         run: |
@@ -121,8 +116,8 @@ jobs:
           </project>
           POMEOF
 
-      # Build the H2 database from the LOCAL data feed (file:// URL) — fully
-      # offline, no NVD API key, no 524s. This rebuilds the cache that
+      # Build the H2 database from the LOCAL data feed (file:// URL),
+      # without the NVD API or an API key. This rebuilds the cache that
       # sonar-scan.yml restores as owasp-nvd-data-*.
       - name: Build OWASP H2 database from data feed
         timeout-minutes: 20
