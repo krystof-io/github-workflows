@@ -41,6 +41,13 @@
         Risk is mitigated: Swagger UI is restricted to non-production profiles only.
         Tracking: https://github.com/swagger-api/swagger-ui/issues/10478
         Suppress until: swagger-ui ships with a patched DOMPurify.
+
+        CVE-2026-140391 and CVE-2026-144292 (reported against DOMPurify 3.4.17 in
+        swagger-ui 5.36.0, High) are bypasses of the SAFE_FOR_TEMPLATES option, and
+        need the sanitized output to be compiled by a template engine such as Vue
+        or AngularJS. Swagger UI never sets that option (the only occurrence in its
+        bundle is DOMPurify's own default of false) and renders with React, so the
+        vulnerable path is not reachable. Fixed upstream in DOMPurify 3.5.0.
     -->
     <suppress>
         <notes><![CDATA[
@@ -53,6 +60,8 @@
         <cve>CVE-2026-49458</cve>
         <cve>CVE-2026-49459</cve>
         <cve>CVE-2026-49978</cve>
+        <cve>CVE-2026-140391</cve>
+        <cve>CVE-2026-144292</cve>
     </suppress>
 
     <!--
